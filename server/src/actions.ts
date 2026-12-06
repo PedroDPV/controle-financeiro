@@ -7,6 +7,39 @@
 import { defineAction, z, type ActionsModule } from "@hatch/space-sdk";
 import { asc, desc, eq, sql } from "drizzle-orm";
 import * as schema from "./schema";
+import { EXAMPLE_CONFIG } from "./config.example";
+
+const MONTH_NAMES_PT = [
+  "janeiro", "fevereiro", "março", "abril", "maio", "junho",
+  "julho", "agosto", "setembro", "outubro", "novembro", "dezembro",
+];
+
+/** Invoice month (YYYY-MM) for a purchase date, given the card's closing day.
+ * Purchases after the closing day fall into next month's invoice. */
+function invoiceMonthFor(date: string, closingDay: number | null): string {
+  const [y = 2026, m = 1] = date.split("-").map(Number);
+  const day = Number(date.slice(8, 10)) || 1;
+  let year = y;
+  let month = m;
+  if (closingDay != null && day > closingDay) {
+    month += 1;
+    if (month > 12) {
+      month = 1;
+      year += 1;
+    }
+  }
+  return `${year}-${String(month).padStart(2, "0")}`;
+}
+
+function monthLabelPt(month: string): string {
+  const [y = 2026, m = 1] = month.split("-").map(Number);
+  return `${MONTH_NAMES_PT[m - 1] ?? ""}/${y}`;
+}
+
+function todayStrServer(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
 
 const dateRe = /^\d{4}-\d{2}-\d{2}$/;
 const monthRe = /^\d{4}-\d{2}$/;
@@ -31,6 +64,104 @@ const transactionShape = z.object({
   notes: z.string().nullable(),
   recurring: z.boolean(),
 });
+
+const cardShape = z.object({
+  id: z.number(),
+  name: z.string(),
+  limit_cents: z.number(),
+  closing_day: z.number().nullable(),
+  due_day: z.number().nullable(),
+});
+
+const purchaseShape = z.object({
+  id: z.number(),
+  card_id: z.number(),
+  description: z.string(),
+  amount_cents: z.number(),
+  date: z.string(),
+  invoice_month: z.string(),
+  category: z.string(),
+  notes: z.string().nullable(),
+});
+
+const cardWithInvoicesShape = cardShape.extend({
+  open_invoice_month: z.string(),
+  open_spent_cents: z.number(),
+  available_cents: z.number().nullable(),
+  percent_used: z.number().nullable(),
+  invoices: z.array(
+    z.object({
+      month: z.string(),
+      total_cents: z.number(),
+      count: z.number(),
+      paid: z.boolean(),
+    }),
+  ),
+});
+
+type CardRow = typeof schema.creditCards.$inferSelect;
+type PurchaseRow = typeof schema.cardPurchases.$inferSelect;
+
+function toPurchase(row: PurchaseRow): z.infer<typeof purchaseShape> {
+  return {
+    id: row.id,
+    card_id: row.cardId,
+    description: row.description,
+    amount_cents: row.amountCents,
+    date: row.date,
+    invoice_month: row.invoiceMonth,
+    category: row.category,
+    notes: row.notes,
+  };
+}
+
+async function listCardsData(db: any) {
+  const cards = await db.select().from(schema.creditCards).orderBy(asc(schema.creditCards.id));
+  const purchases = await db.select().from(schema.cardPurchases);
+  const payments = await db.select().from(schema.cardInvoicePayments);
+  const paidSet = new Set(
+    payments.map(
+      (p: typeof schema.cardInvoicePayments.$inferSelect) =>
+        `${p.cardId}:${p.invoiceMonth}`,
+    ),
+  );
+  const today = todayStrServer();
+  return cards.map((c: CardRow) => {
+    const openMonth = invoiceMonthFor(today, c.closingDay);
+    const byMonth = new Map<string, { total: number; count: number }>();
+    for (const p of purchases) {
+      if (p.cardId !== c.id) continue;
+      const entry = byMonth.get(p.invoiceMonth) ?? { total: 0, count: 0 };
+      entry.total += p.amountCents;
+      entry.count += 1;
+      byMonth.set(p.invoiceMonth, entry);
+    }
+    const open = byMonth.get(openMonth) ?? { total: 0, count: 0 };
+    const invoices = [...byMonth.entries()]
+      .map(([month, v]) => ({
+        month,
+        total_cents: v.total,
+        count: v.count,
+        paid: paidSet.has(`${c.id}:${month}`),
+      }))
+      .sort((a, b) => (a.month < b.month ? -1 : 1));
+    return {
+      id: c.id,
+      name: c.name,
+      limit_cents: c.limitCents,
+      closing_day: c.closingDay,
+      due_day: c.dueDay,
+      open_invoice_month: openMonth,
+      open_spent_cents: open.total,
+      available_cents: c.limitCents > 0 ? c.limitCents - open.total : null,
+      percent_used:
+        c.limitCents > 0
+          ? Math.round((open.total / c.limitCents) * 1000) / 10
+          : null,
+      invoices,
+    };
+  });
+}
 
 type TransactionRow = typeof schema.transactions.$inferSelect;
 
@@ -321,103 +452,404 @@ export const Actions = {
       if ((existing[0]?.n ?? 0) > 0) {
         return { seeded: false, count: 0 };
       }
-      // Example data only — fictional values, no real person or household.
-      // Two incomes (both received on the 5th), the user's half of each
-      // shared fixed cost, and a few solo bills.
+      // Example data only — fictional values from config.example.ts.
+      // No real person or household. Edit that file to change the demo data.
       const today = new Date();
-      const seedDate = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-05`;
+      const seedMonth = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
+      const seedDate = (day: number) =>
+        `${seedMonth}-${String(day).padStart(2, "0")}`;
       const rows: Array<typeof schema.transactions.$inferInsert> = [
-        {
-          kind: "receita",
-          description: "Salário",
-          amountCents: 500_000,
-          date: seedDate,
-          status: "pago",
+        ...EXAMPLE_CONFIG.incomes.map((inc) => ({
+          kind: "receita" as const,
+          description: inc.description,
+          amountCents: inc.amountCents,
+          date: seedDate(inc.day),
+          status: "pago" as const,
           category: "Receita",
-          notes: "Exemplo: recebido todo dia 5.",
-          recurring: 1,
-        },
-        {
-          kind: "receita",
-          description: "Freelance",
-          amountCents: 200_000,
-          date: seedDate,
-          status: "pago",
-          category: "Receita",
-          notes: "Exemplo: recebido todo dia 5.",
-          recurring: 1,
-        },
-        {
-          kind: "despesa",
-          description: "Aluguel — sua metade",
-          amountCents: 75_000,
-          date: seedDate,
-          dueDate: seedDate,
-          status: "pago",
-          category: "Casa — dividido",
-          notes: "Exemplo: total de R$ 1.500,00 dividido com outra pessoa.",
-          recurring: 1,
-        },
-        {
-          kind: "despesa",
-          description: "Internet — sua metade",
-          amountCents: 15_000,
-          date: seedDate,
-          dueDate: seedDate,
-          status: "pago",
-          category: "Casa — dividido",
-          notes: "Exemplo: total de R$ 300,00 dividido com outra pessoa.",
-          recurring: 1,
-        },
-        {
-          kind: "despesa",
-          description: "Luz — sua metade",
-          amountCents: 10_000,
-          date: seedDate,
-          dueDate: seedDate,
-          status: "pago",
-          category: "Casa — dividido",
-          notes: "Exemplo: total de R$ 200,00 dividido com outra pessoa.",
-          recurring: 1,
-        },
-        {
-          kind: "despesa",
-          description: "Parcela do carro",
-          amountCents: 45_000,
-          date: seedDate,
-          dueDate: seedDate,
-          status: "pago",
-          category: "Transporte",
-          recurring: 1,
-        },
-        {
-          kind: "despesa",
-          description: "Plano de saúde",
-          amountCents: 30_000,
-          date: seedDate,
-          dueDate: seedDate,
-          status: "pendente",
-          category: "Saúde",
-          notes: "Exemplo: ainda não pago neste mês.",
-          recurring: 0,
-        },
-        {
-          kind: "despesa",
-          description: "Curso online",
-          amountCents: 25_000,
-          date: seedDate,
-          dueDate: seedDate,
-          status: "pendente",
-          category: "Educação",
-          notes: "Exemplo: ainda não pago neste mês.",
-          recurring: 0,
-        },
+          notes: "Exemplo: recebido todo mês.",
+          recurring: inc.recurring ? 1 : 0,
+        })),
+        ...EXAMPLE_CONFIG.fixedCosts.map((cost) => ({
+          kind: "despesa" as const,
+          description: cost.description,
+          // Custo dividido: lança só a metade (50%) da pessoa.
+          amountCents: cost.split
+            ? Math.round(cost.amountCents / 2)
+            : cost.amountCents,
+          date: seedDate(cost.day),
+          dueDate: seedDate(cost.day),
+          status: (cost.recurring ? "pago" : "pendente") as "pago" | "pendente",
+          category: cost.category,
+          notes: cost.split
+            ? "Exemplo: total dividido com outra pessoa — lançado só a metade."
+            : cost.recurring
+              ? "Exemplo."
+              : "Exemplo: ainda não pago neste mês.",
+          recurring: cost.recurring ? 1 : 0,
+        })),
       ];
       for (const row of rows) {
         await db.insert(schema.transactions).values(row);
       }
       ctx.invalidateQueries();
       return { seeded: true, count: rows.length };
+    },
+  }),
+
+  seedExampleCards: defineAction({
+    description:
+      "One-time import of clearly fictional example credit cards and purchases from config.example.ts, so the Cards tab can be demoed empty. Runs only when no card is registered yet; never overwrites existing data.",
+    request: z.object({}),
+    response: z.object({ seeded: z.boolean(), count: z.number() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const existing = await db
+        .select({ n: sql<number>`count(*)` })
+        .from(schema.creditCards);
+      if ((existing[0]?.n ?? 0) > 0) {
+        return { seeded: false, count: 0 };
+      }
+      const today = new Date();
+      const seedMonth = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
+      const seedDate = `${seedMonth}-05`;
+      const idByName = new Map<string, number>();
+      for (const card of EXAMPLE_CONFIG.creditCards) {
+        const inserted = await db
+          .insert(schema.creditCards)
+          .values({
+            name: card.name,
+            limitCents: card.limitCents,
+            closingDay: card.closingDay,
+            dueDay: card.dueDay,
+          })
+          .returning({ id: schema.creditCards.id });
+        if (inserted[0]) idByName.set(card.name, inserted[0].id);
+      }
+      let count = idByName.size;
+      for (const p of EXAMPLE_CONFIG.cardPurchases) {
+        const cardId = idByName.get(p.cardName);
+        if (!cardId) continue;
+        const card = EXAMPLE_CONFIG.creditCards.find((c) => c.name === p.cardName);
+        await db.insert(schema.cardPurchases).values({
+          cardId,
+          description: p.description,
+          amountCents: p.amountCents,
+          date: seedDate,
+          invoiceMonth: invoiceMonthFor(seedDate, card?.closingDay ?? null),
+          category: p.category,
+          notes: "Exemplo.",
+        });
+        count += 1;
+      }
+      ctx.invalidateQueries();
+      return { seeded: true, count };
+    },
+  }),
+
+  clearAllData: defineAction({
+    description:
+      "Deletes ALL data (transactions, accounts, credit cards, card purchases and invoice payments) so the user can start over with their own data. Use only after confirmation in the app.",
+    request: z.object({ confirm: z.literal("APAGAR TUDO") }),
+    response: okResponse,
+    handler: async (ctx): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.cardInvoicePayments);
+      await db.delete(schema.cardPurchases);
+      await db.delete(schema.creditCards);
+      await db.delete(schema.transactions);
+      await db.delete(schema.accounts);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  listCards: defineAction({
+    description:
+      "Lists the credit cards with each card's open-invoice total, limit, available balance, percent used, and a summary of every invoice that has purchases.",
+    request: z.object({}),
+    response: z.object({ cards: z.array(cardWithInvoicesShape) }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      return { cards: await listCardsData(db) };
+    },
+  }),
+
+  addCard: defineAction({
+    description:
+      "Registers a credit card, with its limit and optional closing/due days.",
+    request: z.object({
+      name: z.string().trim().min(1, "Dê um nome para o cartão.").max(80),
+      limit_cents: z.number().int().min(0).max(999_999_999_99),
+      closing_day: z.number().int().min(1).max(31).nullable().optional(),
+      due_day: z.number().int().min(1).max(31).nullable().optional(),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const result = await db
+        .insert(schema.creditCards)
+        .values({
+          name: args.name,
+          limitCents: args.limit_cents,
+          closingDay: args.closing_day ?? null,
+          dueDay: args.due_day ?? null,
+        })
+        .returning({ id: schema.creditCards.id });
+      const inserted = result[0];
+      if (!inserted) throw new Error("Não foi possível salvar o cartão.");
+      ctx.invalidateQueries();
+      return { id: inserted.id };
+    },
+  }),
+
+  updateCard: defineAction({
+    description:
+      "Edits a credit card (name, limit, closing/due days). Recomputes which invoice each purchase belongs to when the closing day changes.",
+    request: z.object({
+      id: z.number().int().positive(),
+      name: z.string().trim().min(1).max(80),
+      limit_cents: z.number().int().min(0).max(999_999_999_99),
+      closing_day: z.number().int().min(1).max(31).nullable().optional(),
+      due_day: z.number().int().min(1).max(31).nullable().optional(),
+    }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.creditCards)
+        .set({
+          name: args.name,
+          limitCents: args.limit_cents,
+          closingDay: args.closing_day ?? null,
+          dueDay: args.due_day ?? null,
+        })
+        .where(eq(schema.creditCards.id, args.id));
+      const purchases = await db
+        .select()
+        .from(schema.cardPurchases)
+        .where(eq(schema.cardPurchases.cardId, args.id));
+      for (const p of purchases) {
+        await db
+          .update(schema.cardPurchases)
+          .set({
+            invoiceMonth: invoiceMonthFor(p.date, args.closing_day ?? null),
+          })
+          .where(eq(schema.cardPurchases.id, p.id));
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteCard: defineAction({
+    description:
+      "Removes a credit card together with its purchases and invoice payment records.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.cardInvoicePayments)
+        .where(eq(schema.cardInvoicePayments.cardId, args.id));
+      await db
+        .delete(schema.cardPurchases)
+        .where(eq(schema.cardPurchases.cardId, args.id));
+      await db
+        .delete(schema.creditCards)
+        .where(eq(schema.creditCards.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  getCardInvoice: defineAction({
+    description:
+      "Returns one invoice (fatura) of a card: its purchases, total, and whether it has been paid.",
+    request: z.object({
+      card_id: z.number().int().positive(),
+      invoice_month: z.string().regex(monthRe, "Mês inválido (use AAAA-MM)."),
+    }),
+    response: z.object({
+      card_id: z.number(),
+      invoice_month: z.string(),
+      purchases: z.array(purchaseShape),
+      total_cents: z.number(),
+      paid: z.boolean(),
+      paid_date: z.string().nullable(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.cardPurchases)
+        .where(eq(schema.cardPurchases.cardId, args.card_id))
+        .orderBy(asc(schema.cardPurchases.date), asc(schema.cardPurchases.id));
+      const inInvoice = rows.filter((r) => r.invoiceMonth === args.invoice_month);
+      const payments = await db
+        .select()
+        .from(schema.cardInvoicePayments)
+        .where(eq(schema.cardInvoicePayments.cardId, args.card_id));
+      const paid = payments.find((p) => p.invoiceMonth === args.invoice_month);
+      return {
+        card_id: args.card_id,
+        invoice_month: args.invoice_month,
+        purchases: inInvoice.map(toPurchase),
+        total_cents: inInvoice.reduce((s, r) => s + r.amountCents, 0),
+        paid: paid != null,
+        paid_date: paid?.paidDate ?? null,
+      };
+    },
+  }),
+
+  addCardPurchase: defineAction({
+    description:
+      "Registers a purchase on a credit card; it lands in the invoice determined by the purchase date and the card's closing day.",
+    request: z.object({
+      card_id: z.number().int().positive(),
+      description: z.string().trim().min(1, "Escreva o que foi comprado.").max(120),
+      amount_cents: z.number().int().positive().max(999_999_999_99),
+      date: z.string().regex(dateRe, "Data inválida."),
+      category: z.string().trim().min(1).max(60).default("Outros"),
+      notes: z.string().trim().max(500).nullable().optional(),
+    }),
+    response: z.object({ id: z.number(), invoice_month: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const card = await db
+        .select()
+        .from(schema.creditCards)
+        .where(eq(schema.creditCards.id, args.card_id));
+      if (!card[0]) throw new Error("Cartão não encontrado.");
+      const invoiceMonth = invoiceMonthFor(args.date, card[0].closingDay);
+      const result = await db
+        .insert(schema.cardPurchases)
+        .values({
+          cardId: args.card_id,
+          description: args.description,
+          amountCents: args.amount_cents,
+          date: args.date,
+          invoiceMonth,
+          category: args.category,
+          notes: args.notes ?? null,
+        })
+        .returning({ id: schema.cardPurchases.id });
+      const inserted = result[0];
+      if (!inserted) throw new Error("Não foi possível salvar a compra.");
+      ctx.invalidateQueries();
+      return { id: inserted.id, invoice_month: invoiceMonth };
+    },
+  }),
+
+  updateCardPurchase: defineAction({
+    description:
+      "Edits a card purchase; its invoice is recomputed from the new date and the card's closing day.",
+    request: z.object({
+      id: z.number().int().positive(),
+      description: z.string().trim().min(1).max(120),
+      amount_cents: z.number().int().positive().max(999_999_999_99),
+      date: z.string().regex(dateRe, "Data inválida."),
+      category: z.string().trim().min(1).max(60).default("Outros"),
+      notes: z.string().trim().max(500).nullable().optional(),
+    }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.cardPurchases)
+        .where(eq(schema.cardPurchases.id, args.id));
+      const purchase = rows[0];
+      if (!purchase) throw new Error("Compra não encontrada.");
+      const card = await db
+        .select()
+        .from(schema.creditCards)
+        .where(eq(schema.creditCards.id, purchase.cardId));
+      await db
+        .update(schema.cardPurchases)
+        .set({
+          description: args.description,
+          amountCents: args.amount_cents,
+          date: args.date,
+          invoiceMonth: invoiceMonthFor(args.date, card[0]?.closingDay ?? null),
+          category: args.category,
+          notes: args.notes ?? null,
+        })
+        .where(eq(schema.cardPurchases.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteCardPurchase: defineAction({
+    description: "Deletes a purchase from a credit card invoice.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.cardPurchases)
+        .where(eq(schema.cardPurchases.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  payInvoice: defineAction({
+    description:
+      "Marks a card invoice as paid and creates the matching paid expense in the month tab on the payment date. The purchases stay in the card tab; nothing is double-counted.",
+    request: z.object({
+      card_id: z.number().int().positive(),
+      invoice_month: z.string().regex(monthRe, "Mês inválido (use AAAA-MM)."),
+      date: z.string().regex(dateRe, "Data inválida."),
+      account_id: z.number().int().positive().nullable().optional(),
+    }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const card = await db
+        .select()
+        .from(schema.creditCards)
+        .where(eq(schema.creditCards.id, args.card_id));
+      if (!card[0]) throw new Error("Cartão não encontrado.");
+      const existing = await db
+        .select()
+        .from(schema.cardInvoicePayments)
+        .where(eq(schema.cardInvoicePayments.cardId, args.card_id));
+      if (existing.some((p) => p.invoiceMonth === args.invoice_month)) {
+        throw new Error("Essa fatura já está marcada como paga.");
+      }
+      const purchases = await db
+        .select()
+        .from(schema.cardPurchases)
+        .where(eq(schema.cardPurchases.cardId, args.card_id));
+      const total = purchases
+        .filter((p) => p.invoiceMonth === args.invoice_month)
+        .reduce((s, p) => s + p.amountCents, 0);
+      if (total <= 0) throw new Error("Essa fatura não tem compras para pagar.");
+      const insertedTx = await db
+        .insert(schema.transactions)
+        .values({
+          accountId: args.account_id ?? null,
+          kind: "despesa",
+          description: `Fatura ${card[0].name} (${monthLabelPt(args.invoice_month)})`,
+          amountCents: total,
+          date: args.date,
+          dueDate: args.date,
+          status: "pago",
+          category: "Cartão de crédito",
+          notes: "Pagamento da fatura fechada — as compras continuam na aba Cartões.",
+          recurring: 0,
+        })
+        .returning({ id: schema.transactions.id });
+      await db.insert(schema.cardInvoicePayments).values({
+        cardId: args.card_id,
+        invoiceMonth: args.invoice_month,
+        amountCents: total,
+        paidDate: args.date,
+        transactionId: insertedTx[0]?.id ?? null,
+      });
+      ctx.invalidateQueries();
+      return { ok: true };
     },
   }),
 

@@ -19,6 +19,54 @@ export const accounts = sqliteTable("accounts", {
     .$defaultFn(() => new Date()),
 });
 
+export const creditCards = sqliteTable("credit_cards", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull(),
+  /** Total credit limit, in cents. 0 = not set yet. */
+  limitCents: integer("limit_cents").notNull().default(0),
+  /** Invoice closing day of month (1–31) or null. */
+  closingDay: integer("closing_day"),
+  /** Invoice due day of month (1–31) or null. */
+  dueDay: integer("due_day"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const cardPurchases = sqliteTable("card_purchases", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  cardId: integer("card_id").notNull(),
+  description: text("description").notNull(),
+  /** Amount in cents, always positive. */
+  amountCents: integer("amount_cents").notNull(),
+  /** Purchase date, YYYY-MM-DD. */
+  date: text("date").notNull(),
+  /** Invoice month this purchase belongs to, YYYY-MM (computed from the
+   * purchase date and the card's closing day). */
+  invoiceMonth: text("invoice_month").notNull(),
+  category: text("category").notNull().default("Outros"),
+  notes: text("notes"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const cardInvoicePayments = sqliteTable("card_invoice_payments", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  cardId: integer("card_id").notNull(),
+  /** Invoice month that was paid, YYYY-MM. */
+  invoiceMonth: text("invoice_month").notNull(),
+  /** Amount paid, in cents (the invoice total at payment time). */
+  amountCents: integer("amount_cents").notNull(),
+  /** Payment date, YYYY-MM-DD. */
+  paidDate: text("paid_date").notNull(),
+  /** The single month-tab transaction created for this payment, if any. */
+  transactionId: integer("transaction_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 export const transactions = sqliteTable("transactions", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   accountId: integer("account_id"),
