@@ -352,6 +352,164 @@ export const Actions = {
     },
   }),
 
+  getProjection: defineAction({
+    description:
+      "Projects the current month's VARIABLE spending to its end: only the day-to-day spending the user reports ad hoc (spontaneous paid expenses in the month tab plus purchases on open card invoices). Fixed bills, paid invoices, old installments, pending bills and income never enter this view. Returns the daily average per bucket (Pix/cash vs. card), the projection to the last day of the month, the per-day totals, and the per-day totals split by category.",
+    request: z.object({}),
+    response: z.object({
+      month: z.string(),
+      today: z.string(),
+      days_elapsed: z.number(),
+      days_in_month: z.number(),
+      days_remaining: z.number(),
+      pix: z.object({
+        spent_cents: z.number(),
+        daily_avg_cents: z.number(),
+        projected_cents: z.number(),
+      }),
+      card: z.object({
+        spent_cents: z.number(),
+        daily_avg_cents: z.number(),
+        projected_cents: z.number(),
+      }),
+      spent_total_cents: z.number(),
+      daily: z.array(
+        z.object({
+          date: z.string(),
+          pix_cents: z.number(),
+          card_cents: z.number(),
+        }),
+      ),
+      daily_categories: z.array(
+        z.object({
+          date: z.string(),
+          category: z.string(),
+          cents: z.number(),
+        }),
+      ),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const today = todayStrServer();
+      const month = today.slice(0, 7);
+      const [ty = 1970, tm = 1] = today.split("-").map(Number);
+      const daysInMonth = new Date(ty, tm, 0).getDate();
+      const daysElapsed = Number(today.slice(8, 10)) || 1;
+      const daysRemaining = daysInMonth - daysElapsed;
+
+      const payments = await db.select().from(schema.cardInvoicePayments);
+      // A paid invoice shows up in the month tab as a "fatura" expense, but
+      // it is card money from the previous cycle — never count it as Pix,
+      // or the projection double-counts the card bucket.
+      const invoiceTxIds = new Set(
+        payments
+          .map((p) => p.transactionId)
+          .filter((id): id is number => id != null),
+      );
+      const paidInvoiceKeys = new Set(
+        payments.map((p) => `${p.cardId}:${p.invoiceMonth}`),
+      );
+
+      const dailyMap = new Map<string, { pix: number; card: number }>();
+      for (let d = 1; d <= daysElapsed; d++) {
+        dailyMap.set(`${month}-${String(d).padStart(2, "0")}`, {
+          pix: 0,
+          card: 0,
+        });
+      }
+      const addDaily = (date: string, bucket: "pix" | "card", cents: number) => {
+        const entry = dailyMap.get(date);
+        if (entry) entry[bucket] += cents;
+      };
+
+      // Variable spending per day, split by category, so the tab can show
+      // what the money went on each day (all categories or one at a time).
+      const categoryMap = new Map<string, Map<string, number>>();
+      const addCategory = (date: string, category: string, cents: number) => {
+        let byCategory = categoryMap.get(date);
+        if (!byCategory) {
+          byCategory = new Map();
+          categoryMap.set(date, byCategory);
+        }
+        byCategory.set(category, (byCategory.get(category) ?? 0) + cents);
+      };
+
+      // This view is ONLY about variable spending: fixed bills, paid
+      // invoices, old installments, pending bills and income never count
+      // here — not in the totals, not in the daily average, nowhere.
+      let pixSpent = 0;
+      const txs = await db.select().from(schema.transactions);
+      for (const t of txs) {
+        if (t.kind !== "despesa" || t.status !== "pago") continue;
+        if (!t.date.startsWith(month) || t.date > today) continue;
+        // Out: fixed (recurring) bills, anything registered with a due
+        // date (the user's bills), and paid card invoices (card money from
+        // the previous cycle, already covered by the card bucket's own
+        // history — counting it here would double-count).
+        if (t.recurring === 1 || t.dueDate != null || invoiceTxIds.has(t.id)) {
+          continue;
+        }
+        pixSpent += t.amountCents;
+        addDaily(t.date, "pix", t.amountCents);
+        addCategory(t.date, t.category, t.amountCents);
+      }
+
+      let cardSpent = 0;
+      const purchases = await db.select().from(schema.cardPurchases);
+      for (const p of purchases) {
+        if (!p.date.startsWith(month) || p.date > today) continue;
+        if (paidInvoiceKeys.has(`${p.cardId}:${p.invoiceMonth}`)) continue;
+        // "Parcelas antigas" entries are a pre-existing invoice balance
+        // registered as one lump sum, not spending of this month: out.
+        if (p.description.toLowerCase().includes("parcelas antigas")) {
+          continue;
+        }
+        cardSpent += p.amountCents;
+        addDaily(p.date, "card", p.amountCents);
+        addCategory(p.date, p.category, p.amountCents);
+      }
+
+      const project = (spent: number) => {
+        const avg = spent / daysElapsed;
+        return { avg, projected: Math.round(avg * daysInMonth) };
+      };
+      const pixProj = project(pixSpent);
+      const cardProj = project(cardSpent);
+
+      return {
+        month,
+        today,
+        days_elapsed: daysElapsed,
+        days_in_month: daysInMonth,
+        days_remaining: daysRemaining,
+        pix: {
+          spent_cents: pixSpent,
+          daily_avg_cents: pixProj.avg,
+          projected_cents: pixProj.projected,
+        },
+        card: {
+          spent_cents: cardSpent,
+          daily_avg_cents: cardProj.avg,
+          projected_cents: cardProj.projected,
+        },
+        spent_total_cents: pixSpent + cardSpent,
+        daily: [...dailyMap.entries()].map(([date, v]) => ({
+          date,
+          pix_cents: v.pix,
+          card_cents: v.card,
+        })),
+        daily_categories: [...categoryMap.entries()].flatMap(
+          ([date, byCategory]) =>
+            [...byCategory.entries()].map(([category, cents]) => ({
+              date,
+              category,
+              cents,
+            })),
+        ),
+      };
+    },
+  }),
+
   addTransaction: defineAction({
     description: "Adds an income or expense entry.",
     request: z.object(transactionInput),
@@ -659,6 +817,101 @@ export const Actions = {
         .where(eq(schema.creditCards.id, args.id));
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  mergeCards: defineAction({
+    description:
+      "Merges two credit cards into one: every purchase and invoice payment of the source card moves to the target card, the limit becomes the sum of both, and the source card is removed. Use it when two registered cards turn out to be the same account (for example a physical card and its virtual card). Purchase history is fully preserved.",
+    request: z.object({
+      source_card_id: z.number().int().positive(),
+      target_card_id: z.number().int().positive(),
+    }),
+    response: z.object({
+      merged: z.boolean(),
+      card_id: z.number().nullable(),
+      moved_purchases: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      if (args.source_card_id === args.target_card_id) {
+        return {
+          merged: false,
+          card_id: args.target_card_id,
+          moved_purchases: 0,
+        };
+      }
+      const [target] = await db
+        .select()
+        .from(schema.creditCards)
+        .where(eq(schema.creditCards.id, args.target_card_id));
+      const [source] = await db
+        .select()
+        .from(schema.creditCards)
+        .where(eq(schema.creditCards.id, args.source_card_id));
+      if (!target || !source) {
+        return { merged: false, card_id: null, moved_purchases: 0 };
+      }
+      const purchases = await db
+        .select()
+        .from(schema.cardPurchases)
+        .where(eq(schema.cardPurchases.cardId, source.id));
+      for (const p of purchases) {
+        await db
+          .update(schema.cardPurchases)
+          .set({ cardId: target.id })
+          .where(eq(schema.cardPurchases.id, p.id));
+      }
+      const sourcePayments = await db
+        .select()
+        .from(schema.cardInvoicePayments)
+        .where(eq(schema.cardInvoicePayments.cardId, source.id));
+      if (sourcePayments.length > 0) {
+        const targetPayments = await db
+          .select()
+          .from(schema.cardInvoicePayments)
+          .where(eq(schema.cardInvoicePayments.cardId, target.id));
+        const targetMonths = new Set(
+          targetPayments.map((p) => p.invoiceMonth),
+        );
+        for (const pay of sourcePayments) {
+          if (targetMonths.has(pay.invoiceMonth)) {
+            // Same invoice month already has a payment on the target:
+            // fold the amount into it and drop the duplicate record.
+            // The month-tab expense it created stays untouched.
+            const existing = targetPayments.find(
+              (p) => p.invoiceMonth === pay.invoiceMonth,
+            );
+            if (existing) {
+              await db
+                .update(schema.cardInvoicePayments)
+                .set({ amountCents: existing.amountCents + pay.amountCents })
+                .where(eq(schema.cardInvoicePayments.id, existing.id));
+            }
+            await db
+              .delete(schema.cardInvoicePayments)
+              .where(eq(schema.cardInvoicePayments.id, pay.id));
+          } else {
+            await db
+              .update(schema.cardInvoicePayments)
+              .set({ cardId: target.id })
+              .where(eq(schema.cardInvoicePayments.id, pay.id));
+          }
+        }
+      }
+      await db
+        .update(schema.creditCards)
+        .set({ limitCents: target.limitCents + source.limitCents })
+        .where(eq(schema.creditCards.id, target.id));
+      await db
+        .delete(schema.creditCards)
+        .where(eq(schema.creditCards.id, source.id));
+      ctx.invalidateQueries();
+      return {
+        merged: true,
+        card_id: target.id,
+        moved_purchases: purchases.length,
+      };
     },
   }),
 

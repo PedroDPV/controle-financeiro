@@ -33,6 +33,22 @@ Esta é a parte mais importante para não misturar as coisas:
   pagar, o app cria **uma única despesa paga** na aba Mês, no mês do
   pagamento — as compras continuam na aba Cartões e nada é contado duas
   vezes.
+- Se dois cartões cadastrados forem a mesma conta (por exemplo, o cartão
+  físico e o seu cartão virtual), dá para juntar os dois num só: as
+  compras e os pagamentos passam para o cartão que fica, o limite vira a
+  soma dos dois e o histórico é preservado.
+
+### Aba Projeção de gastos
+
+- Mostra **só os gastos variáveis** do mês: o que você lança no dia a dia
+  via Pix/dinheiro e as compras nas faturas abertas dos cartões. Contas
+  fixas, contas pagas, parcelas antigas e receita não entram aqui.
+- Para Pix/dinheiro e para cartão, separados: quanto já foi gasto, a média
+  por dia e a projeção de quanto vai fechar o mês se continuar no mesmo
+  ritmo.
+- Um gráfico de linha do gasto acumulado (o que já foi gasto + a projeção
+  até o último dia do mês) e um gráfico de barras por dia, com filtro por
+  categoria, para ver em quais dias o gasto se concentrou.
 
 ## Como replicar este app na sua Muse
 
@@ -43,8 +59,8 @@ Você não precisa instalar nada nem copiar código. É só isto:
    parecido com este:
 
    > "Replica para mim o app Controle Financeiro deste repositório
-   > (cole o link aqui). Cria a versão minha, com as abas Mês e Cartões,
-   > e me guia passo a passo para preencher com os meus dados."
+   > (cole o link aqui). Cria a versão minha, com as abas Mês, Cartões e
+   > Projeção, e me guia passo a passo para preencher com os meus dados."
 
 3. A sua Muse vai criar o app no seu Muse, igual a este, mas vazio (ou só
    com dados de exemplo, se você pedir). Depois ela vai te perguntar os
@@ -150,6 +166,10 @@ bun run build
 
 ## Histórico
 
+- **v4 — aba Projeção de gastos:** projeção dos gastos variáveis até o
+  fim do mês (Pix/dinheiro e cartão, separados), com gráfico de linha do
+  acumulado e gráfico de barras por dia com filtro por categoria; ação
+  para juntar dois cartões da mesma conta num só, somando os limites.
 - **v3 — aba Cartões:** faturas abertas por cartão, com limite, disponível,
   % usada, fechamento/vencimento, lançamento de compras e pagamento da
   fatura sem duplicar. Configuração de exemplo em

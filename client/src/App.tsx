@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -12,6 +12,7 @@ type Tx = MonthData["transactions"][number];
 type Account = ApiResponse<typeof api, "listAccounts">["accounts"][number];
 type Card = ApiResponse<typeof api, "listCards">["cards"][number];
 type Purchase = ApiResponse<typeof api, "getCardInvoice">["purchases"][number];
+type Projection = ApiResponse<typeof api, "getProjection">;
 
 const MONTH_NAMES = [
   "janeiro", "fevereiro", "março", "abril", "maio", "junho",
@@ -822,6 +823,401 @@ function PurchaseForm({
   );
 }
 
+/* ---------------- Projeção de gastos ---------------- */
+
+// Aba Projeção de gastos: SÓ os gastos variáveis do mês — os custos
+// avulsos que você lança no dia a dia (Pix/dinheiro na aba Mês +
+// compras nas faturas abertas dos cartões). Contas fixas, contas pagas,
+// faturas pagas, parcelas antigas e receita NÃO entram aqui: nem nos
+// totais, nem na média, nem nos gráficos.
+
+type Bucket = Projection["pix"];
+
+function BucketSection({
+  title,
+  bucket,
+  daysInMonth,
+}: {
+  title: string;
+  bucket: Bucket;
+  daysInMonth: number;
+}) {
+  return (
+    <section
+      className="mt-8 border-t border-[var(--border)] pt-5"
+      aria-label={title}
+    >
+      <h2 className="ledger text-lg font-semibold">{title}</h2>
+      <dl className="mt-3 grid grid-cols-3 gap-3 text-center">
+        <div>
+          <dt className="text-xs text-[var(--dim)]">Já gastou</dt>
+          <dd className="money mt-1 font-semibold">
+            {fmtBRL(bucket.spent_cents)}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-xs text-[var(--dim)]">Média por dia</dt>
+          <dd className="money mt-1 font-semibold">
+            {fmtBRL(Math.round(bucket.daily_avg_cents))}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-xs text-[var(--dim)]">
+            Projeção até dia {daysInMonth}
+          </dt>
+          <dd className="money mt-1 font-semibold">
+            {fmtBRL(bucket.projected_cents)}
+          </dd>
+        </div>
+      </dl>
+    </section>
+  );
+}
+
+/* Line chart: cumulative variable spending up to today (solid), then the
+   projection line to the last day of the month (dashed), extending the
+   same daily average. Pix + card combined. */
+function ProjectionLineChart({ data }: { data: Projection }) {
+  const { days_elapsed, days_in_month } = data;
+  const totalAvg =
+    (data.pix.daily_avg_cents + data.card.daily_avg_cents) as number;
+  const projectedTotal =
+    data.pix.projected_cents + data.card.projected_cents;
+
+  const actual: Array<{ day: number; cents: number }> = [];
+  let acc = 0;
+  for (const d of data.daily) {
+    acc += d.pix_cents + d.card_cents;
+    actual.push({ day: dayOf(d.date), cents: acc });
+  }
+  const projected: Array<{ day: number; cents: number }> = [];
+  const lastActual = actual[actual.length - 1];
+  if (lastActual) projected.push({ ...lastActual });
+  for (let day = days_elapsed + 1; day <= days_in_month; day++) {
+    projected.push({
+      day,
+      cents: Math.round(data.spent_total_cents + totalAvg * (day - days_elapsed)),
+    });
+  }
+
+  const W = 340;
+  const H = 150;
+  const PAD_L = 6;
+  const PAD_R = 6;
+  const PAD_T = 10;
+  const PAD_B = 18;
+  const maxCents = Math.max(projectedTotal, data.spent_total_cents, 1);
+  const x = (day: number) =>
+    PAD_L + ((day - 1) / Math.max(days_in_month - 1, 1)) * (W - PAD_L - PAD_R);
+  const y = (cents: number) =>
+    PAD_T + (1 - cents / maxCents) * (H - PAD_T - PAD_B);
+  const toPoints = (pts: Array<{ day: number; cents: number }>) =>
+    pts.map((p) => `${x(p.day).toFixed(1)},${y(p.cents).toFixed(1)}`).join(" ");
+
+  return (
+    <section className="mt-8" aria-label="Projeção do gasto acumulado">
+      <h2 className="ledger text-lg font-semibold">Projeção até o fim do mês</h2>
+      <p className="mt-1 text-sm text-[var(--dim)]">
+        Gasto variável acumulado até hoje e, no mesmo ritmo, até o dia{" "}
+        {days_in_month}: <strong className="money text-[var(--text)]">{fmtBRL(projectedTotal)}</strong>
+      </p>
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="mt-3 w-full"
+        role="img"
+        aria-label={`Linha do gasto variável acumulado: ${fmtBRL(data.spent_total_cents)} até hoje, dia ${days_elapsed}, projetando ${fmtBRL(projectedTotal)} até o dia ${days_in_month}.`}
+      >
+        <line
+          x1={PAD_L}
+          y1={H - PAD_B}
+          x2={W - PAD_R}
+          y2={H - PAD_B}
+          stroke="var(--border)"
+          strokeWidth="1"
+        />
+        {actual.length > 1 && (
+          <polyline
+            points={toPoints(actual)}
+            fill="none"
+            stroke="var(--accent)"
+            strokeWidth="2.5"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+          />
+        )}
+        {projected.length > 1 && (
+          <polyline
+            points={toPoints(projected)}
+            fill="none"
+            stroke="var(--amber)"
+            strokeWidth="2.5"
+            strokeDasharray="5 4"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+          />
+        )}
+        {lastActual && (
+          <circle
+            cx={x(lastActual.day)}
+            cy={y(lastActual.cents)}
+            r="3.5"
+            fill="var(--accent)"
+          />
+        )}
+        <text x={PAD_L} y={H - 4} fontSize="10" fill="var(--dim)">
+          dia 1
+        </text>
+        {lastActual && days_elapsed > 1 && days_elapsed < days_in_month && (
+          <text
+            x={x(lastActual.day)}
+            y={H - 4}
+            fontSize="10"
+            fill="var(--dim)"
+            textAnchor="middle"
+          >
+            hoje
+          </text>
+        )}
+        <text x={W - PAD_R} y={H - 4} fontSize="10" fill="var(--dim)" textAnchor="end">
+          dia {days_in_month}
+        </text>
+      </svg>
+      <p className="mt-1 flex gap-4 text-xs text-[var(--dim)]">
+        <span>
+          <span
+            className="mr-1 inline-block h-0.5 w-4 align-middle bg-[var(--accent)]"
+            aria-hidden="true"
+          />
+          Acumulado até hoje
+        </span>
+        <span>
+          <span
+            className="mr-1 inline-block h-0.5 w-4 align-middle bg-[var(--amber)]"
+            aria-hidden="true"
+          />
+          Projeção no mesmo ritmo
+        </span>
+      </p>
+    </section>
+  );
+}
+
+/* Bar chart: variable spending per day, with a category filter — all
+   categories together (stacked Pix + card) or one category at a time. */
+function DailyChart({ data }: { data: Projection }) {
+  const [filter, setFilter] = useState<string>("todas");
+
+  const categories = useMemo(() => {
+    const totals = new Map<string, number>();
+    for (const c of data.daily_categories) {
+      totals.set(c.category, (totals.get(c.category) ?? 0) + c.cents);
+    }
+    return [...totals.entries()]
+      .map(([category, cents]) => ({ category, cents }))
+      .sort((a, b) => b.cents - a.cents);
+  }, [data.daily_categories]);
+
+  const filteredByDate = useMemo(() => {
+    if (filter === "todas") return null;
+    const map = new Map<string, number>();
+    for (const c of data.daily_categories) {
+      if (c.category === filter) {
+        map.set(c.date, (map.get(c.date) ?? 0) + c.cents);
+      }
+    }
+    return map;
+  }, [data.daily_categories, filter]);
+
+  const values = data.daily.map((d) =>
+    filteredByDate
+      ? (filteredByDate.get(d.date) ?? 0)
+      : d.pix_cents + d.card_cents,
+  );
+  const max = Math.max(1, ...values);
+  const filterTotal = categories.find((c) => c.category === filter)?.cents;
+
+  return (
+    <section className="mt-8" aria-label="Gasto variável de cada dia">
+      <h2 className="ledger text-lg font-semibold">Gasto por dia</h2>
+
+      {categories.length > 0 && (
+        <div
+          className="mt-3 flex flex-wrap gap-2"
+          role="group"
+          aria-label="Filtrar o gráfico por categoria"
+        >
+          <button
+            type="button"
+            aria-pressed={filter === "todas"}
+            onClick={() => setFilter("todas")}
+            className={`rounded-full border px-3 py-1.5 text-sm ${
+              filter === "todas"
+                ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-ink)]"
+                : "border-[var(--border)] text-[var(--text)]"
+            }`}
+          >
+            Todas
+          </button>
+          {categories.map((c) => (
+            <button
+              key={c.category}
+              type="button"
+              aria-pressed={filter === c.category}
+              onClick={() => setFilter(c.category)}
+              className={`rounded-full border px-3 py-1.5 text-sm ${
+                filter === c.category
+                  ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-ink)]"
+                  : "border-[var(--border)] text-[var(--text)]"
+              }`}
+            >
+              {c.category}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {filteredByDate && filterTotal != null && (
+        <p className="mt-3 text-sm text-[var(--dim)]">
+          {filter} até hoje:{" "}
+          <strong className="money text-[var(--text)]">
+            {fmtBRL(filterTotal)}
+          </strong>
+        </p>
+      )}
+
+      <div
+        className="mt-3 flex h-28 items-end gap-1"
+        role="img"
+        aria-label={
+          filteredByDate
+            ? `Barras do gasto diário da categoria ${filter}, do dia 1 até hoje, dia ${data.days_elapsed}.`
+            : `Barras do gasto variável diário de Pix e cartão do dia 1 até hoje, dia ${data.days_elapsed}.`
+        }
+      >
+        {data.daily.map((d, i) => {
+          const total = values[i] ?? 0;
+          return (
+            <div
+              key={d.date}
+              className="flex min-w-0 flex-1 flex-col items-center justify-end self-stretch"
+              title={`Dia ${dayOf(d.date)}: ${fmtBRL(total)}`}
+            >
+              <div className="flex w-full flex-1 flex-col justify-end">
+                {filteredByDate ? (
+                  <div
+                    className="w-full bg-[var(--accent)]"
+                    style={{ height: `${(total / max) * 100}%` }}
+                  />
+                ) : (
+                  <>
+                    <div
+                      className="w-full bg-[var(--amber)]"
+                      style={{ height: `${(d.card_cents / max) * 100}%` }}
+                    />
+                    <div
+                      className="w-full bg-[var(--accent)]"
+                      style={{ height: `${(d.pix_cents / max) * 100}%` }}
+                    />
+                  </>
+                )}
+              </div>
+              <span className="mt-1 text-[10px] leading-none text-[var(--dim)]">
+                {dayOf(d.date)}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+      {!filteredByDate && (
+        <p className="mt-2 flex gap-4 text-xs text-[var(--dim)]">
+          <span>
+            <span
+              className="mr-1 inline-block h-2.5 w-2.5 bg-[var(--accent)]"
+              aria-hidden="true"
+            />
+            Pix / dinheiro
+          </span>
+          <span>
+            <span
+              className="mr-1 inline-block h-2.5 w-2.5 bg-[var(--amber)]"
+              aria-hidden="true"
+            />
+            Cartão
+          </span>
+        </p>
+      )}
+    </section>
+  );
+}
+
+function ProjectionView() {
+  const query = useQuery({
+    queryKey: ["projection"],
+    queryFn: () => api.getProjection({}),
+  });
+  const data = query.data;
+
+  if (query.isPending) {
+    return <p className="py-16 text-center text-[var(--dim)]">Carregando…</p>;
+  }
+  if (query.error || !data) {
+    return (
+      <p className="py-16 text-center text-[var(--danger)]" role="alert">
+        Não consegui calcular a projeção.{" "}
+        <button
+          type="button"
+          className="underline"
+          onClick={() => void query.refetch()}
+        >
+          Tentar de novo
+        </button>
+      </p>
+    );
+  }
+
+  const hasSpending = data.spent_total_cents > 0;
+
+  return (
+    <>
+      <p className="pt-4 text-center text-sm text-[var(--dim)]">
+        {monthLabel(data.month)} · até hoje, dia {data.days_elapsed} de{" "}
+        {data.days_in_month}
+        {data.days_remaining > 0 &&
+          ` · faltam ${data.days_remaining} ${
+            data.days_remaining === 1 ? "dia" : "dias"
+          }`}
+      </p>
+      <p className="mt-1 text-center text-sm text-[var(--dim)]">
+        Só os gastos variáveis (Pix, dinheiro e cartão) — contas fixas e
+        contas pagas não entram.
+      </p>
+
+      {!hasSpending ? (
+        <p className="py-16 text-center text-[var(--dim)]">
+          Ainda não há gastos variáveis lançados neste mês. Quando você
+          lançar os primeiros gastos no Pix ou no cartão, a projeção aparece
+          aqui.
+        </p>
+      ) : (
+        <>
+          <BucketSection
+            title="Pix / dinheiro"
+            bucket={data.pix}
+            daysInMonth={data.days_in_month}
+          />
+          <BucketSection
+            title="Cartão de crédito"
+            bucket={data.card}
+            daysInMonth={data.days_in_month}
+          />
+          <ProjectionLineChart data={data} />
+          <DailyChart data={data} />
+        </>
+      )}
+    </>
+  );
+}
+
 /* ---------------- App ---------------- */
 
 export function App() {
@@ -844,7 +1240,7 @@ export function App() {
     queryKey: ["accounts"],
     queryFn: () => api.listAccounts({}),
   });
-  const [tab, setTab] = useState<"mes" | "cartoes">("mes");
+  const [tab, setTab] = useState<"mes" | "cartoes" | "projecao">("mes");
   const [cardFormOpen, setCardFormOpen] = useState(false);
   const [editingCard, setEditingCard] = useState<Card | null>(null);
   const [cardError, setCardError] = useState<string | null>(null);
@@ -1109,7 +1505,7 @@ export function App() {
           </button>
         </nav>
 
-        {/* Tabs: Mês (faturas pagas / a pagar) x Cartões (faturas abertas) */}
+        {/* Tabs: Mês (faturas pagas / a pagar) x Cartões (faturas abertas) x Projeção (só gastos variáveis) */}
         <div
           className="mt-4 flex gap-2"
           role="tablist"
@@ -1140,6 +1536,19 @@ export function App() {
             }`}
           >
             Cartões
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "projecao"}
+            onClick={() => setTab("projecao")}
+            className={`flex-1 rounded-[var(--radius)] border px-3 py-2 text-sm font-medium ${
+              tab === "projecao"
+                ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-ink)]"
+                : "border-[var(--border)] text-[var(--text)]"
+            }`}
+          >
+            Projeção
           </button>
         </div>
 
@@ -1724,6 +2133,7 @@ export function App() {
             </section>
           </>
         )}
+        {tab === "projecao" && <ProjectionView />}
       </main>
     </div>
   );
