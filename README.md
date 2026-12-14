@@ -4,6 +4,13 @@ Aplicativo pessoal de controle financeiro mensal: receitas, despesas, contas
 fixas (inclusive custos divididos, contabilizados pela metade de cada parte)
 e cartões de crédito — com a fatura aberta separada da fatura já paga.
 
+Interface moderna e limpa, com cara de plataforma financeira: cabeçalho fixo
+com navegação (barra inferior no celular), cartões de resumo, selos de
+situação nos lançamentos e ícones por categoria. O tema é configurável:
+botão de sol/lua no topo alterna entre claro e escuro na hora, e a
+engrenagem abre a configuração "Tema do app" (Sistema, Claro ou Escuro) —
+a escolha fica guardada no aparelho.
+
 ## O que o app faz
 
 ### Aba Mês
@@ -89,11 +96,11 @@ Antes de começar, deixe anotado:
 
 1. **Mande o link do repositório para a sua Muse** (como explicado acima)
    e peça para ela criar a sua versão do app.
-2. **Abra o app vazio.** Se quiser ver como funciona antes, toque em
-   "Usar dados de exemplo" na aba Mês e "Usar cartões de exemplo" na aba
-   Cartões — são valores fictícios, só para demonstração.
-3. **Apague os dados de exemplo** quando for começar de verdade: na aba
-   Cartões tem "Apagar tudo e começar do zero". Também dá para apagar
+2. **Abra o app vazio.** Se quiser ver como funciona antes, peça para a
+   sua Muse carregar os dados de exemplo (ações `seedExampleData` e
+   `seedExampleCards`) — são valores fictícios, só para demonstração.
+3. **Apague os dados de exemplo** quando for começar de verdade: peça para
+   a sua Muse apagar tudo (ação `clearAllData`). Também dá para apagar
    lançamento por lançamento, se preferir.
 4. **Cadastre as receitas** na aba Mês ("+ Novo lançamento", tipo
    Receita), com valor e dia em que o dinheiro cai.
@@ -146,7 +153,9 @@ o app recalcula na hora.
 ```
 server/src/config.example.ts  # dados de exemplo (fictícios) — o único
                               # arquivo para personalizar o seed
-client/    # frontend React (App.tsx, Widget.tsx, api.ts)
+client/    # frontend React (App.tsx = aba Mês e tema, Cards.tsx = aba
+           # Cartões, Projection.tsx = aba Projeção, ui.tsx = peças
+           # visuais e tema claro/escuro, Widget.tsx, api.ts)
 server/    # server actions (actions.ts) e schema Drizzle (schema.ts)
 drizzle/   # migrations SQL (0003_credit_cards.sql = aba Cartões)
 ```
@@ -166,6 +175,12 @@ bun run build
 
 ## Histórico
 
+- **v5 — redesign visual completo:** interface moderna e limpa, com cara
+  de plataforma (cabeçalho fixo, navegação inferior no celular, cartões de
+  resumo, selos de situação, ícones por categoria) e tema claro/escuro
+  configurável (botão de sol/lua no topo + configuração "Tema do app" com
+  Sistema, Claro e Escuro, guardada no aparelho). Só visual: nenhuma
+  funcionalidade, regra ou dado mudou.
 - **v4 — aba Projeção de gastos:** projeção dos gastos variáveis até o
   fim do mês (Pix/dinheiro e cartão, separados), com gráfico de linha do
   acumulado e gráfico de barras por dia com filtro por categoria; ação

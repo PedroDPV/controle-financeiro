@@ -1,9 +1,10 @@
 // Widget: a glanceable view of the current month — how much is left and how
-// much is still to pay. Reads the same getMonth action the app uses.
+// much is still to pay. Reads the same getMonth action the app uses, built
+// from the widget kit so it matches the app's new look.
 
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./api";
-import { widgetId, widgetSize } from "./spaceTarget";
+import { Glance, WidgetFrame } from "./widget-kit";
 
 function fmtBRL(cents: number): string {
   return new Intl.NumberFormat("pt-BR", {
@@ -29,51 +30,42 @@ export function Widget() {
     queryFn: () => api.getMonth({ month }),
   });
   const s = query.data?.summary;
-  const big = widgetSize === "large" || widgetSize === "medium";
   const monthName = MONTH_NAMES[Number(month.slice(5, 7)) - 1] ?? "";
 
   return (
-    <div
-      className="flex h-screen w-screen flex-col items-center justify-center p-3 text-center"
-      data-widget={widgetId ?? "default"}
-      data-widget-size={widgetSize ?? "small"}
-      style={{ color: "var(--text)" }}
-    >
-      {query.isPending && <p className="text-sm">Carregando…</p>}
-      {query.error && <p className="text-sm">Não foi possível carregar.</p>}
-      {s && (
-        <>
-          <p className="text-xs" style={{ color: "var(--dim)" }}>
-            Sobrou em {monthName}
-          </p>
-          <p
-            className={`ledger money font-bold ${big ? "text-4xl" : "text-2xl"}`}
-            style={{
-              color:
-                s.balance_cents < 0 ? "var(--danger)" : "var(--accent)",
-              fontVariantNumeric: "tabular-nums",
-            }}
-          >
-            {fmtBRL(s.balance_cents)}
-          </p>
-          <p className={`mt-1 ${big ? "text-sm" : "text-xs"}`}>
-            Falta pagar:{" "}
-            <strong style={{ color: "var(--amber)" }}>
-              {fmtBRL(s.pending_expense_cents)}
-            </strong>
-            {s.pending_count > 0 &&
-              ` · ${s.pending_count} ${s.pending_count === 1 ? "conta" : "contas"}`}
-          </p>
-          {s.overdue_count > 0 && (
-            <p
-              className={big ? "text-sm" : "text-xs"}
-              style={{ color: "var(--danger)" }}
-            >
-              {s.overdue_count} vencida{s.overdue_count === 1 ? "" : "s"}
-            </p>
-          )}
-        </>
+    <WidgetFrame>
+      {query.isPending && (
+        <Glance label={`Sobrou · ${monthName.slice(0, 3)}`} value="…" />
       )}
-    </div>
+      {query.error && (
+        <Glance
+          label={`Sobrou · ${monthName.slice(0, 3)}`}
+          value="—"
+          caption="Não foi possível carregar."
+        />
+      )}
+      {s && (
+        <Glance
+          label={`Sobrou · ${monthName.slice(0, 3)}`}
+          value={fmtBRL(s.balance_cents)}
+          tone={s.balance_cents < 0 ? "alert" : undefined}
+          caption={
+            s.overdue_count > 0
+              ? `A pagar ${fmtBRL(s.pending_expense_cents)} · ${s.overdue_count} vencida${s.overdue_count === 1 ? "" : "s"}`
+              : `A pagar ${fmtBRL(s.pending_expense_cents)}`
+          }
+          rows={[
+            {
+              id: "falta-pagar",
+              title: `Falta pagar · ${fmtBRL(s.pending_expense_cents)}`,
+            },
+            {
+              id: "contas",
+              title: `Contas pendentes · ${s.pending_count}`,
+            },
+          ]}
+        />
+      )}
+    </WidgetFrame>
   );
 }
